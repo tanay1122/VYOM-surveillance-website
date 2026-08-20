@@ -6,7 +6,13 @@ import {
   Terminal, MoreHorizontal
 } from 'lucide-react';
 
-const CAMERA_STREAM_URL = "https://images.unsplash.com/photo-1633526542795-dd71131b742e?auto=format&fit=crop&q=80&w=1200";
+// Firebase Imports
+import { ref, onValue, set } from "firebase/database";
+import { db } from "./firebase";
+
+// --- CONFIGURATION ---
+// Update this with your ESP32-CAM IP address during the demo
+const CAMERA_STREAM_URL = "http://192.168.1.XX:81/stream"; 
 
 type OperatingMode = 'MANUAL' | 'AUTOMATIC';
 
@@ -32,26 +38,95 @@ const Panel = ({ children, className = '' }: { children: React.ReactNode, classN
 
 export default function App() {
   const [mode, setMode] = useState<OperatingMode>('MANUAL');
-  const [uptime, setUptime] = useState(200);
+  const [uptime, setUptime] = useState(0);
   const [logs, setLogs] = useState<LogEntry[]>([
-    { id: '1', timestamp: new Date(), message: 'All systems operational. Awaiting commands.', type: 'info' }
+    { id: '1', timestamp: new Date(), message: 'VYOM System Online. Syncing with Cloud...', type: 'info' }
   ]);
   const logsEndRef = useRef<HTMLDivElement>(null);
 
   const [sensorData, setSensorData] = useState<SensorData>({
     ir: false,
-    mq2: 30, // 3.0%
-    mq135: 1044, // 52.2%
-    distance: 120.4,
+    mq2: 0,
+    mq135: 0,
+    distance: 0,
   });
 
-  const [pumpActive, setPumpActive] = useState(true);
+  const [pumpActive, setPumpActive] = useState(false);
   const [nozzleActive, setNozzleActive] = useState(false);
 
+  // --- FIREBASE REAL-TIME SYNC ---
   useEffect(() => {
-    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [logs]);
+    // 1. Listen for Telemetry (Sensors)
+    const telemetryRef = ref(db, 'telemetry');
+    onValue(telemetryRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setSensorData({
+          ir: data.ir || false,
+          mq2: data.mq2 || 0,
+          mq135: data.mq135 || 0,
+          distance: data.distance || 0
+        });
+      }
+    });
 
+    // 2. Listen for System Status (Mode, Pump, Nozzle)
+    const statusRef = ref(db, 'status');
+    onValue(statusRef, (snapshot) => {
+      const data = snapshot.val();
+      if (data) {
+        setMode(data.mode || 'MANUAL');
+        setPumpActive(data.pump || false);
+        setNozzleActive(data.nozzle || false);
+      }
+    });
+
+    addLog("Cloud Sync established. Live data active.", "info");
+  }, []);
+
+  // --- ACTIONS ---
+  const addLog = (message: string, type: 'info' | 'warning' | 'error' = 'info') => {
+    setLogs(prev => [...prev, { id: Math.random().toString(36).substr(2, 9), timestamp: new Date(), message, type }].slice(-50));
+  };
+
+  const handleModeToggle = () => {
+    const newMode = mode === 'MANUAL' ? 'AUTOMATIC' : 'MANUAL';
+    set(ref(db, 'status/mode'), newMode);
+    addLog(`Mode updated to ${newMode}`, 'warning');
+  };
+
+  const handleControlCommand = (cmd: string) => {
+    if (mode === 'AUTOMATIC') return;
+    set(ref(db, 'controls/move'), cmd);
+    addLog(`D-PAD: ${cmd} issued to Robot`, 'info');
+    
+    // Auto-clear command after short burst to prevent robot from running forever
+    setTimeout(() => {
+        set(ref(db, 'controls/move'), "IDLE");
+    }, 500);
+  };
+
+  const togglePump = () => {
+    const newState = !pumpActive;
+    set(ref(db, 'status/pump'), newState);
+    addLog(`Pump System set to ${newState ? 'ACTIVE' : 'INACTIVE'}`, 'info');
+  };
+
+  const toggleNozzle = () => {
+    const newState = !nozzleActive;
+    set(ref(db, 'status/nozzle'), newState);
+    addLog(`Nozzle Dispersal set to ${newState ? 'ACTIVE' : 'INACTIVE'}`, 'info');
+  };
+
+  const handleEmergencyStop = () => {
+    set(ref(db, 'status/mode'), 'MANUAL');
+    set(ref(db, 'controls/move'), 'STOP');
+    set(ref(db, 'status/pump'), false);
+    set(ref(db, 'status/nozzle'), false);
+    addLog('EMERGENCY STOP! All systems reset to safe state.', 'error');
+  };
+
+  // Uptime Counter
   useEffect(() => {
     const timer = setInterval(() => setUptime(prev => prev + 1), 1000);
     return () => clearInterval(timer);
@@ -64,44 +139,9 @@ export default function App() {
     return `${h}:${m}:${s}`;
   };
 
-  const addLog = (message: string, type: 'info' | 'warning' | 'error' = 'info') => {
-    setLogs(prev => [...prev, { id: Math.random().toString(36).substr(2, 9), timestamp: new Date(), message, type }].slice(-50));
-  };
-
-  const handleModeToggle = () => {
-    const newMode = mode === 'MANUAL' ? 'AUTOMATIC' : 'MANUAL';
-    setMode(newMode);
-    addLog(`Mode switched to ${newMode}`, 'info');
-    if (newMode === 'AUTOMATIC') {
-      setPumpActive(false);
-      setNozzleActive(false);
-    }
-  };
-
-  const handleControlCommand = (cmd: string) => {
-    if (mode === 'AUTOMATIC') return;
-    addLog(`Command issued: ${cmd}`, 'info');
-  };
-
-  const handleEmergencyStop = () => {
-    setMode('MANUAL');
-    setPumpActive(false);
-    setNozzleActive(false);
-    addLog('EMERGENCY STOP ACTIVATED. All systems halted.', 'error');
-  };
-
-  // Simulate sensors
   useEffect(() => {
-    const interval = setInterval(() => {
-      setSensorData(prev => ({
-        ...prev,
-        mq2: Math.max(0, prev.mq2 + (Math.random() * 2 - 1)),
-        mq135: Math.max(0, prev.mq135 + (Math.random() * 10 - 5)),
-        distance: Math.max(5, prev.distance + (Math.random() * 2 - 1)),
-      }));
-    }, 2000);
-    return () => clearInterval(interval);
-  }, []);
+    logsEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [logs]);
 
   return (
     <div className="h-[100dvh] w-full bg-vyom-bg text-gray-200 font-sans p-4 flex flex-col gap-4 overflow-hidden selection:bg-vyom-yellow selection:text-black">
@@ -115,7 +155,7 @@ export default function App() {
           <div className="flex flex-col">
             <h1 className="text-xl font-bold tracking-wide text-white">VYOM DASHBOARD</h1>
             <div className="flex items-center gap-1.5 text-[10px] font-bold tracking-widest text-vyom-yellow">
-              <div className="w-2 h-2 rounded-full bg-vyom-yellow"></div>
+              <div className="w-2 h-2 rounded-full bg-vyom-yellow animate-pulse"></div>
               SYSTEM ONLINE
             </div>
           </div>
@@ -125,7 +165,7 @@ export default function App() {
           <div className="flex items-center gap-3 bg-vyom-panel border border-vyom-border rounded-full px-4 py-1.5 cursor-pointer" onClick={handleModeToggle}>
             <span className={`text-[10px] font-bold tracking-wider ${mode==='MANUAL' ? 'text-vyom-yellow' : 'text-gray-500'}`}>MANUAL</span>
             <div className="w-10 h-5 bg-[#050505] rounded-full relative border border-gray-700">
-              <div className={`absolute top-[1px] w-4 h-4 rounded-full transition-all duration-300 ${mode==='MANUAL' ? 'left-[2px] bg-white' : 'left-[20px] bg-gray-400'}`}></div>
+              <div className={`absolute top-[1px] w-4 h-4 rounded-full transition-all duration-300 ${mode==='MANUAL' ? 'left-[2px] bg-vyom-yellow' : 'left-[20px] bg-gray-400'}`}></div>
             </div>
             <span className={`text-[10px] font-bold tracking-wider ${mode==='AUTOMATIC' ? 'text-gray-400' : 'text-gray-500'}`}>AUTO</span>
           </div>
@@ -146,58 +186,57 @@ export default function App() {
               <Camera size={16} className="text-vyom-yellow" /> LIVE FEED
             </div>
             <div className="border border-vyom-red/50 bg-vyom-red/10 px-2 py-0.5 flex items-center gap-1.5 rounded">
-              <div className="w-1.5 h-1.5 bg-vyom-red rounded-full"></div>
+              <div className="w-1.5 h-1.5 bg-vyom-red rounded-full animate-ping"></div>
               <span className="text-[10px] text-vyom-red font-bold tracking-wider">LIVE</span>
             </div>
           </div>
           <div className="relative flex-1 bg-black rounded border border-vyom-border overflow-hidden">
-            <img src={CAMERA_STREAM_URL} className="w-full h-full object-cover opacity-60" />
-            <div className="absolute top-4 left-4 w-6 h-6 border-t-2 border-l-2 border-vyom-yellow"></div>
-            <div className="absolute top-4 right-4 w-6 h-6 border-t-2 border-r-2 border-vyom-yellow"></div>
-            <div className="absolute bottom-4 left-4 w-6 h-6 border-b-2 border-l-2 border-vyom-yellow"></div>
-            <div className="absolute bottom-4 right-4 w-6 h-6 border-b-2 border-r-2 border-vyom-yellow"></div>
-            <div className="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2">
-              <div className="w-16 h-16 border border-vyom-yellow/30 rounded-full flex items-center justify-center">
-                <div className="w-1 h-1 bg-vyom-yellow rounded-full"></div>
-              </div>
-            </div>
+            <img 
+                src={CAMERA_STREAM_URL} 
+                className="w-full h-full object-contain" 
+                onError={(e) => { (e.target as HTMLImageElement).src = 'https://images.unsplash.com/photo-1485827404703-89b55fcc595e?auto=format&fit=crop&q=80&w=800'; }}
+            />
+            <div className="absolute top-4 left-4 w-6 h-6 border-t-2 border-l-2 border-vyom-yellow opacity-50"></div>
+            <div className="absolute top-4 right-4 w-6 h-6 border-t-2 border-r-2 border-vyom-yellow opacity-50"></div>
+            <div className="absolute bottom-4 left-4 w-6 h-6 border-b-2 border-l-2 border-vyom-yellow opacity-50"></div>
+            <div className="absolute bottom-4 right-4 w-6 h-6 border-b-2 border-r-2 border-vyom-yellow opacity-50"></div>
           </div>
           <div className="flex justify-between items-center mt-3 text-[10px] font-mono text-gray-400">
             <div className="flex items-center gap-2">
               <BarChart2 size={12} className="text-vyom-yellow" />
-              Stream Latency: <span className="text-vyom-yellow font-bold">34ms</span>
+              Stream Latency: <span className="text-vyom-yellow font-bold">~40ms</span>
             </div>
-            <div>RES: 1080p / 60FPS</div>
+            <div>NET: {CAMERA_STREAM_URL.includes('192') ? 'LOCAL_WIFI' : 'SIMULATED'}</div>
           </div>
         </Panel>
 
         {/* Center Column: Command Center */}
         <Panel className="w-full lg:w-[320px] xl:w-[360px] shrink-0">
-          <h2 className="text-sm font-bold text-white mb-6">COMMAND CENTER</h2>
+          <h2 className="text-sm font-bold text-white mb-6 tracking-widest">COMMAND CENTER</h2>
           
-          <div className={`flex-1 flex flex-col items-center justify-center mb-8 ${mode === 'AUTOMATIC' ? 'opacity-50 pointer-events-none' : ''}`}>
-            <div className="grid grid-cols-3 gap-2">
+          <div className={`flex-1 flex flex-col items-center justify-center mb-8 ${mode === 'AUTOMATIC' ? 'opacity-30 pointer-events-none' : ''}`}>
+            <div className="grid grid-cols-3 gap-3">
               <div></div>
-              <button className="w-12 h-12 bg-vyom-card border border-vyom-border rounded-lg flex items-center justify-center hover:bg-gray-800 transition-colors" onPointerDown={()=>handleControlCommand('UP')}><ChevronUp size={24}/></button>
+              <button onClick={()=>handleControlCommand('UP')} className="w-14 h-14 bg-vyom-card border border-vyom-border rounded-xl flex items-center justify-center hover:bg-vyom-yellow hover:text-black transition-all active:scale-90"><ChevronUp size={28}/></button>
               <div></div>
               
-              <button className="w-12 h-12 bg-vyom-card border border-vyom-border rounded-lg flex items-center justify-center hover:bg-gray-800 transition-colors" onPointerDown={()=>handleControlCommand('LEFT')}><ChevronLeft size={24}/></button>
-              <button className="w-12 h-12 bg-vyom-card border border-vyom-red/50 rounded-lg flex items-center justify-center hover:bg-vyom-red/20 transition-colors" onClick={()=>handleControlCommand('STOP')}><Square size={16} className="text-vyom-red" strokeWidth={3}/></button>
-              <button className="w-12 h-12 bg-vyom-card border border-vyom-border rounded-lg flex items-center justify-center hover:bg-gray-800 transition-colors" onPointerDown={()=>handleControlCommand('RIGHT')}><ChevronRight size={24}/></button>
+              <button onClick={()=>handleControlCommand('LEFT')} className="w-14 h-14 bg-vyom-card border border-vyom-border rounded-xl flex items-center justify-center hover:bg-vyom-yellow hover:text-black transition-all active:scale-90"><ChevronLeft size={28}/></button>
+              <button onClick={()=>handleControlCommand('STOP')} className="w-14 h-14 bg-vyom-card border border-vyom-red/50 rounded-xl flex items-center justify-center hover:bg-vyom-red/20 transition-all active:scale-90"><Square size={20} className="text-vyom-red" fill="currentColor"/></button>
+              <button onClick={()=>handleControlCommand('RIGHT')} className="w-14 h-14 bg-vyom-card border border-vyom-border rounded-xl flex items-center justify-center hover:bg-vyom-yellow hover:text-black transition-all active:scale-90"><ChevronRight size={28}/></button>
               
               <div></div>
-              <button className="w-12 h-12 bg-vyom-card border border-vyom-border rounded-lg flex items-center justify-center hover:bg-gray-800 transition-colors" onPointerDown={()=>handleControlCommand('DOWN')}><ChevronDown size={24}/></button>
+              <button onClick={()=>handleControlCommand('DOWN')} className="w-14 h-14 bg-vyom-card border border-vyom-border rounded-xl flex items-center justify-center hover:bg-vyom-yellow hover:text-black transition-all active:scale-90"><ChevronDown size={28}/></button>
               <div></div>
             </div>
           </div>
 
-          <div className={`flex flex-col gap-3 mb-6 ${mode === 'AUTOMATIC' ? 'opacity-50 pointer-events-none' : ''}`}>
-            <div className="bg-vyom-card border border-vyom-border rounded-lg p-3 flex justify-between items-center cursor-pointer" onClick={()=>setPumpActive(!pumpActive)}>
+          <div className={`flex flex-col gap-3 mb-6 ${mode === 'AUTOMATIC' ? 'opacity-30 pointer-events-none' : ''}`}>
+            <div className="bg-vyom-card border border-vyom-border rounded-lg p-3 flex justify-between items-center cursor-pointer hover:border-vyom-yellow/50 transition-colors" onClick={togglePump}>
               <div className="flex gap-3 items-center">
                 <Droplet size={18} className={pumpActive ? 'text-vyom-yellow' : 'text-gray-500'} />
                 <div className="flex flex-col">
-                  <span className="text-xs font-bold text-white">PUMP SYSTEM</span>
-                  <span className="text-[10px] text-gray-500 font-mono mt-0.5">Fluid delivery</span>
+                  <span className="text-xs font-bold text-white uppercase tracking-wider">Pump System</span>
+                  <span className={`text-[9px] font-mono mt-0.5 ${pumpActive ? 'text-vyom-yellow' : 'text-gray-500'}`}>{pumpActive ? 'ACTIVE' : 'STANDBY'}</span>
                 </div>
               </div>
               <div className={`w-10 h-5 rounded-full relative transition-colors ${pumpActive ? 'bg-vyom-yellow' : 'bg-gray-700'}`}>
@@ -205,80 +244,80 @@ export default function App() {
               </div>
             </div>
             
-            <div className="bg-vyom-card border border-vyom-border rounded-lg p-3 flex justify-between items-center cursor-pointer" onClick={()=>setNozzleActive(!nozzleActive)}>
+            <div className="bg-vyom-card border border-vyom-border rounded-lg p-3 flex justify-between items-center cursor-pointer hover:border-vyom-yellow/50 transition-colors" onClick={toggleNozzle}>
               <div className="flex gap-3 items-center">
                 <Wind size={18} className={nozzleActive ? 'text-vyom-yellow' : 'text-gray-500'} />
                 <div className="flex flex-col">
-                  <span className="text-xs font-bold text-white">NOZZLE ACTIVATION</span>
-                  <span className="text-[10px] text-gray-500 font-mono mt-0.5">Dispersal array</span>
+                  <span className="text-xs font-bold text-white uppercase tracking-wider">Nozzle Spray</span>
+                  <span className={`text-[9px] font-mono mt-0.5 ${nozzleActive ? 'text-vyom-yellow' : 'text-gray-500'}`}>{nozzleActive ? 'ACTIVE' : 'STANDBY'}</span>
                 </div>
               </div>
-              <div className={`w-10 h-5 rounded-full relative transition-colors ${nozzleActive ? 'bg-white' : 'bg-gray-700'}`}>
-                <div className={`absolute top-[2px] w-4 h-4 rounded-full transition-all ${nozzleActive ? 'right-[2px] bg-gray-900' : 'left-[2px] bg-white'}`}></div>
+              <div className={`w-10 h-5 rounded-full relative transition-colors ${nozzleActive ? 'bg-vyom-yellow' : 'bg-gray-700'}`}>
+                <div className={`absolute top-[2px] w-4 h-4 rounded-full transition-all ${nozzleActive ? 'right-[2px]' : 'left-[2px]'}`}></div>
               </div>
             </div>
           </div>
 
-          <button onClick={handleEmergencyStop} className="w-full bg-stripes-red border border-vyom-red/50 text-vyom-red font-bold text-sm py-3 rounded-lg flex items-center justify-center gap-2 hover:bg-vyom-red hover:text-white transition-colors">
-            <AlertCircle size={16} /> EMERGENCY STOP
+          <button onClick={handleEmergencyStop} className="w-full bg-vyom-red/10 border border-vyom-red/50 text-vyom-red font-bold text-xs py-3 rounded-lg flex items-center justify-center gap-2 hover:bg-vyom-red hover:text-white transition-all uppercase tracking-widest">
+            <AlertCircle size={16} /> Emergency Stop
           </button>
         </Panel>
 
         {/* Right Column: Telemetry */}
         <Panel className="w-full lg:w-[300px] xl:w-[340px] shrink-0">
           <div className="flex justify-between items-center mb-6">
-            <h2 className="text-sm font-bold text-white">TELEMETRY & SENSORS</h2>
+            <h2 className="text-sm font-bold text-white tracking-widest uppercase">Telemetry</h2>
             <Activity size={16} className="text-vyom-yellow" />
           </div>
           
           <div className="flex flex-col gap-4">
             <div className="bg-vyom-card border border-vyom-border rounded-lg p-4">
-              <div className="flex items-center gap-2 text-[11px] font-bold text-white mb-4 tracking-wider">
-                <Scan size={14} className="text-vyom-yellow" /> IR SENSOR
+              <div className="flex items-center gap-2 text-[10px] font-bold text-gray-500 mb-4 tracking-widest uppercase">
+                <Scan size={14} className="text-vyom-yellow" /> IR Status
               </div>
               <div className="flex justify-between items-end">
-                <span className="text-[11px] text-gray-400">Status</span>
-                <span className={`text-sm font-bold tracking-wider ${sensorData.ir ? 'text-vyom-red' : 'text-vyom-yellow'}`}>
-                  {sensorData.ir ? 'OBSTACLE' : 'CLEAR'}
+                <span className="text-[10px] text-gray-600 uppercase">Detection</span>
+                <span className={`text-sm font-bold tracking-wider ${sensorData.ir ? 'text-vyom-red animate-pulse' : 'text-vyom-yellow'}`}>
+                  {sensorData.ir ? 'OBJECT DETECTED' : 'PATH CLEAR'}
                 </span>
               </div>
             </div>
             
             <div className="bg-vyom-card border border-vyom-border rounded-lg p-4">
-              <div className="flex items-center gap-2 text-[11px] font-bold text-white mb-4 tracking-wider">
-                <Wind size={14} className="text-vyom-yellow" /> ULTRASONIC
+              <div className="flex items-center gap-2 text-[10px] font-bold text-gray-500 mb-4 tracking-widest uppercase">
+                <Wind size={14} className="text-vyom-yellow" /> Ultrasonic
               </div>
               <div className="flex justify-between items-end mb-2">
-                <span className="text-[11px] text-gray-400">Distance</span>
+                <span className="text-[10px] text-gray-600 uppercase">Distance</span>
                 <span className="text-sm font-bold text-vyom-yellow font-mono tracking-wider">{sensorData.distance.toFixed(1)} CM</span>
               </div>
-              <div className="w-full bg-gray-800 h-1.5 rounded-full overflow-hidden">
-                <div className="bg-vyom-yellow h-full transition-all duration-300" style={{width: `${Math.min(100, (sensorData.distance/400)*100)}%`}}></div>
+              <div className="w-full bg-gray-800 h-1 rounded-full overflow-hidden">
+                <div className="bg-vyom-yellow h-full transition-all duration-300 shadow-[0_0_8px_rgba(255,255,0,0.5)]" style={{width: `${Math.min(100, (sensorData.distance/400)*100)}%`}}></div>
               </div>
             </div>
 
             <div className="bg-vyom-card border border-vyom-border rounded-lg p-4">
-              <div className="flex items-center gap-2 text-[11px] font-bold text-white mb-4 tracking-wider">
-                <Flame size={14} className="text-vyom-orange" /> MQ-2 (SMOKE)
+              <div className="flex items-center gap-2 text-[10px] font-bold text-gray-500 mb-4 tracking-widest uppercase">
+                <Flame size={14} className="text-vyom-orange" /> MQ-2 (Smoke)
               </div>
               <div className="flex justify-between items-end mb-2">
-                <span className="text-[11px] text-gray-400">Concentration</span>
-                <span className="text-sm font-bold text-vyom-yellow font-mono tracking-wider">{((sensorData.mq2/1000)*100).toFixed(1)}%</span>
+                <span className="text-[10px] text-gray-600 uppercase">Concentration</span>
+                <span className="text-sm font-bold text-vyom-orange font-mono tracking-wider">{sensorData.mq2} <small className="text-[10px] opacity-50">PPM</small></span>
               </div>
-              <div className="w-full bg-gray-800 h-1.5 rounded-full overflow-hidden">
-                <div className="bg-vyom-yellow h-full transition-all duration-300" style={{width: `${Math.min(100, (sensorData.mq2/1000)*100)}%`}}></div>
+              <div className="w-full bg-gray-800 h-1 rounded-full overflow-hidden">
+                <div className="bg-vyom-orange h-full transition-all duration-300" style={{width: `${Math.min(100, (sensorData.mq2/1000)*100)}%`}}></div>
               </div>
             </div>
 
             <div className="bg-vyom-card border border-vyom-border rounded-lg p-4">
-              <div className="flex items-center gap-2 text-[11px] font-bold text-white mb-4 tracking-wider">
+              <div className="flex items-center gap-2 text-[10px] font-bold text-gray-500 mb-4 tracking-widest uppercase">
                 <Wind size={14} className="text-vyom-yellow" /> MQ-135 (AQI)
               </div>
               <div className="flex justify-between items-end mb-2">
-                <span className="text-[11px] text-gray-400">PPM Ratio</span>
-                <span className="text-sm font-bold text-vyom-yellow font-mono tracking-wider">{((sensorData.mq135/2000)*100).toFixed(1)}%</span>
+                <span className="text-[10px] text-gray-600 uppercase">Air Quality</span>
+                <span className="text-sm font-bold text-vyom-yellow font-mono tracking-wider">{sensorData.mq135} <small className="text-[10px] opacity-50">PPM</small></span>
               </div>
-              <div className="w-full bg-gray-800 h-1.5 rounded-full overflow-hidden">
+              <div className="w-full bg-gray-800 h-1 rounded-full overflow-hidden">
                 <div className="bg-vyom-yellow h-full transition-all duration-300" style={{width: `${Math.min(100, (sensorData.mq135/2000)*100)}%`}}></div>
               </div>
             </div>
@@ -288,24 +327,24 @@ export default function App() {
       </div>
 
       {/* Bottom Log */}
-      <Panel className="mt-0 h-[100px] shrink-0 p-3">
-        <div className="flex justify-between items-center mb-2">
-          <div className="flex items-center gap-2 text-[11px] font-bold text-white tracking-widest">
-            <span className="font-mono">{'>_'}</span> SYSTEM EVENT LOG
+      <Panel className="mt-0 h-[110px] shrink-0 p-3">
+        <div className="flex justify-between items-center mb-2 border-b border-vyom-border pb-1">
+          <div className="flex items-center gap-2 text-[10px] font-bold text-white tracking-widest">
+            <Terminal size={14} className="text-vyom-yellow" /> MISSION EVENT LOG
           </div>
-          <MoreHorizontal size={14} className="text-gray-500" />
+          <span className="text-[9px] text-gray-600 font-mono">ENCRYPTED_UPLINK_SECURE</span>
         </div>
-        <div className="flex-1 overflow-y-auto font-mono text-[10px] lg:text-[11px] space-y-1.5 custom-scrollbar pr-2">
+        <div className="flex-1 overflow-y-auto font-mono text-[10px] space-y-1.5 custom-scrollbar pr-2">
           {logs.map((log) => (
             <div key={log.id} className="flex items-center gap-3">
-              <span className="text-gray-500 shrink-0">{log.timestamp.toTimeString().split(' ')[0]} {log.timestamp.getMilliseconds().toString().padStart(3, '0')}</span>
-              <span className={`px-1.5 py-0.5 rounded text-[9px] lg:text-[10px] font-bold shrink-0
-                ${log.type === 'error' ? 'bg-vyom-red/20 text-vyom-red' : 
-                  log.type === 'warning' ? 'bg-vyom-orange/20 text-vyom-orange' : 
-                  'bg-vyom-yellow/20 text-vyom-yellow'}`}>
-                [ {log.type === 'error' ? 'ERR' : log.type === 'warning' ? 'WRN' : 'OK '} ]
+              <span className="text-gray-600 shrink-0">[{log.timestamp.toLocaleTimeString()}]</span>
+              <span className={`px-1 rounded text-[9px] font-bold shrink-0
+                ${log.type === 'error' ? 'text-vyom-red' : 
+                  log.type === 'warning' ? 'text-vyom-orange' : 
+                  'text-vyom-yellow'}`}>
+                {log.type.toUpperCase()}
               </span>
-              <span className="text-gray-300 truncate">{log.message}</span>
+              <span className="text-gray-400 truncate tracking-tight">{log.message}</span>
             </div>
           ))}
           <div ref={logsEndRef} />
